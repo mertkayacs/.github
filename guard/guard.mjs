@@ -1,7 +1,10 @@
 import fs from "node:fs";
-import { scan } from "./patterns.mjs";
+import { HIGH_RULES, scan } from "./patterns.mjs";
 
 const apiRoot = "https://api.github.com";
+const NOTICE = "[removed by comment guard: unsafe command or link]";
+const TRUSTED = ["OWNER", "MEMBER", "COLLABORATOR"];
+const isHigh = (hit) => HIGH_RULES.has(hit.rule);
 
 export function defang(text) {
   return String(text || "")
@@ -11,16 +14,19 @@ export function defang(text) {
     .replace(/\./g, "[.]");
 }
 
-function shouldSkip(author) {
-  if (!author) return false;
-  if (["OWNER", "MEMBER", "COLLABORATOR"].includes(author.author_association)) return true;
-  if (author.type === "Bot") return true;
-  return typeof author.login === "string" && author.login.endsWith("[bot]");
+function authorOf(value) {
+  return value?.user || value?.author || value || {};
 }
 
-function authorFromObject(value) {
-  if (!value) return null;
-  return value.author || value.user || (value.login || value.author_association || value.type ? value : null);
+// GitHub puts the association on the comment, issue, pull request or
+// discussion itself (author_association in REST and webhooks,
+// authorAssociation in GraphQL), not on the user object.
+function shouldSkip(value) {
+  if (!value) return false;
+  if (TRUSTED.includes(value.author_association || value.authorAssociation)) return true;
+  const author = authorOf(value);
+  if (author.type === "Bot" || author.__typename === "Bot") return true;
+  return typeof author.login === "string" && author.login.endsWith("[bot]");
 }
 
 export async function handleEvent(payload, env = process.env, fetchImpl = globalThis.fetch) {
@@ -29,7 +35,7 @@ export async function handleEvent(payload, env = process.env, fetchImpl = global
   const dryRun = env.DRY_RUN === "1";
   let acted = false;
 
-  const api = async (path, options = {}) => {
+  const request = async (path, options = {}) => {
     const response = await fetchImpl(path.startsWith("http") ? path : `${apiRoot}${path}`, {
       ...options,
       headers: {
@@ -40,10 +46,30 @@ export async function handleEvent(payload, env = process.env, fetchImpl = global
       },
     });
     if (!response.ok) {
-      throw new Error(`GitHub API ${response.status}`);
+      const error = new Error(`GitHub API ${response.status}`);
+      error.status = response.status;
+      throw error;
     }
+    return response;
+  };
+
+  const api = async (path, options = {}) => {
+    const response = await request(path, options);
     if (response.status === 204) return null;
     return response.json();
+  };
+
+  // Follows Link rel="next", at most 10 pages.
+  const list = async (path) => {
+    const items = [];
+    let url = path;
+    for (let page = 0; url && page < 10; page++) {
+      const response = await request(url);
+      items.push(...await response.json());
+      url = response.headers?.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
+      if (url && !url.startsWith(`${apiRoot}/`)) url = null;
+    }
+    return items;
   };
 
   const graphql = async (query, variables = {}) => {
@@ -52,20 +78,52 @@ export async function handleEvent(payload, env = process.env, fetchImpl = global
       body: JSON.stringify({ query, variables }),
       headers: { "Content-Type": "application/json" },
     });
-    if (result.errors?.length) throw new Error("GitHub GraphQL API failed");
+    if (result.errors?.length) {
+      const error = new Error("GitHub GraphQL API failed");
+      error.notFound = result.errors.every((item) => item.type === "NOT_FOUND");
+      throw error;
+    }
     return result.data;
   };
 
-  const record = (kind, author, url, rule, text) => {
-    const login = author?.login || "unknown";
+  // High rules are warnings, low rules are notices only.
+  const record = (kind, source, url, hits, text) => {
+    const login = authorOf(source).login || "unknown";
     const excerpt = defang(text);
     const safeUrl = defang(url || "unknown");
-    fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `- **comment-guard** ${kind} by ${login} at ${safeUrl} rule=${rule}: ${excerpt}\n`);
-    console.log(`::warning title=comment-guard::${kind} by ${login} at ${url || "unknown"} rule=${rule}`);
+    for (const hit of hits) {
+      fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `- **comment-guard** ${kind} by ${login} at ${safeUrl} rule=${hit.rule}: ${excerpt}\n`);
+      console.log(`::${isHigh(hit) ? "warning" : "notice"} title=comment-guard::${kind} by ${login} at ${url || "unknown"} rule=${hit.rule}`);
+    }
   };
 
-  const deleteComment = async (kind, comment, url) => {
-    if (!dryRun) await api(url, { method: "DELETE" });
+  // A comment that is already gone (404) counts as removed.
+  const deleteComment = async (url) => {
+    try {
+      await api(url, { method: "DELETE" });
+    } catch (error) {
+      if (error.status !== 404) throw error;
+    }
+  };
+
+  const deleteDiscussionComment = async (id) => {
+    try {
+      await graphql("mutation($id:ID!){deleteDiscussionComment(input:{id:$id}){clientMutationId}}", { id });
+    } catch (error) {
+      if (!error.notFound) throw error;
+    }
+  };
+
+  // Returns the hits and, when a high rule matched, the redacted body:
+  // matching lines are replaced, and the whole body when the command is
+  // split over lines so that no single line matches.
+  const redact = (body) => {
+    const hits = scan(body || "", { repo });
+    if (!hits.some(isHigh)) return { hits, safe: null };
+    const safe = body.split("\n")
+      .map((line) => (scan(line, { repo }).some(isHigh) ? NOTICE : line))
+      .join("\n");
+    return { hits, safe: scan(safe, { repo }).some(isHigh) ? NOTICE : safe };
   };
 
   const ensureLabel = async () => {
@@ -83,44 +141,34 @@ export async function handleEvent(payload, env = process.env, fetchImpl = global
     return label;
   };
 
-  const patchBody = async (number, body, kind) => {
-    if (!body) return;
-    let changed = false;
-    const safeBody = body.split("\n").map((line) => {
-      if (scan(line, { repo }).length) {
-        changed = true;
-        return "[removed by comment guard: unsafe command or link]";
-      }
-      return line;
-    }).join("\n");
-    if (!changed) return;
-    const hits = [...new Set(body.split("\n").flatMap((line) => scan(line, { repo }).map((item) => item.rule)))];
+  const patchBody = async (issue, kind) => {
+    if (shouldSkip(issue)) return;
+    const { hits, safe } = redact(issue.body);
+    record(kind, issue, issue.html_url || issue.url, hits, issue.body);
+    if (safe === null) return;
     if (!dryRun) {
       await ensureLabel();
-      await api(`/repos/${repo}/issues/${number}`, {
+      await api(`/repos/${repo}/issues/${issue.number}`, {
         method: "PATCH",
-        body: JSON.stringify({ body: safeBody }),
+        body: JSON.stringify({ body: safe }),
         headers: { "Content-Type": "application/json" },
       });
-      await api(`/repos/${repo}/issues/${number}/labels`, {
+      await api(`/repos/${repo}/issues/${issue.number}/labels`, {
         method: "POST",
         body: JSON.stringify({ labels: ["guard-flagged"] }),
         headers: { "Content-Type": "application/json" },
       });
     }
-    for (const rule of hits) record(kind, {}, "", rule, body);
     acted = true;
   };
 
-  const scanComment = async (kind, comment, deleteUrl) => {
-    if (shouldSkip(authorFromObject(comment))) return;
+  const scanComment = async (kind, comment, remove) => {
+    if (shouldSkip(comment)) return;
     const text = comment.body || "";
     const hits = scan(text, { repo });
-    if (!hits.length) return;
-    for (const hit of hits) {
-      record(kind, authorFromObject(comment), comment.html_url || comment.url, hit.rule, text);
-      if (!dryRun) await deleteComment(kind, comment, deleteUrl);
-    }
+    record(kind, comment, comment.html_url || comment.url, hits, text);
+    if (!hits.some(isHigh)) return;
+    if (!dryRun) await remove();
     acted = true;
   };
 
@@ -131,90 +179,64 @@ export async function handleEvent(payload, env = process.env, fetchImpl = global
     if (eventName === "issue_comment") {
       const comment = payload.comment;
       const url = comment.url || `/repos/${repo}/issues/comments/${comment.id}`;
-      await scanComment("issue comment", comment, url);
+      await scanComment("issue comment", comment, () => deleteComment(url));
     } else if (eventName === "pull_request_review_comment") {
       const comment = payload.comment;
       const url = comment.url || `/repos/${repo}/pulls/comments/${comment.id}`;
-      await scanComment("pull request review comment", comment, url);
+      await scanComment("pull request review comment", comment, () => deleteComment(url));
     } else if (eventName === "issues") {
       const issue = payload.issue;
-      if (shouldSkip(authorFromObject(issue))) return acted;
-      await patchBody(issue.number, issue.body, issue.pull_request ? "pull request body" : "issue body");
+      await patchBody(issue, issue.pull_request ? "pull request body" : "issue body");
     } else if (eventName === "pull_request_target") {
-      const pr = payload.pull_request;
-      if (shouldSkip(authorFromObject(pr))) return acted;
-      await patchBody(pr.number, pr.body, "pull request body");
+      await patchBody(payload.pull_request, "pull request body");
     } else if (eventName === "discussion") {
-      const discussion = payload.discussion;
-      if (shouldSkip(authorFromObject(discussion))) return acted;
-      await patchDiscussion(discussion, "discussion body");
+      await patchDiscussion(payload.discussion, "discussion body");
     } else if (eventName === "discussion_comment") {
       const comment = payload.comment;
-      if (shouldSkip(authorFromObject(comment))) return acted;
-      const hits = scan(comment.body || "", { repo });
-      if (hits.length) {
-        for (const hit of hits) record("discussion comment", authorFromObject(comment), comment.html_url || comment.url, hit.rule, comment.body);
-        if (!dryRun) await graphql("mutation($id:ID!){deleteDiscussionComment(input:{id:$id}){clientMutationId}}", { id: comment.node_id || comment.id });
-        acted = true;
-      }
+      await scanComment("discussion comment", comment, () => deleteDiscussionComment(comment.node_id || comment.id));
     }
   } else if (["schedule", "workflow_dispatch"].includes(eventName)) {
+    // Already handled content needs no bookkeeping: a redacted body no longer
+    // matches, and deleting a comment that is already gone is tolerated.
     const cutoff = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
     const since = cutoff.slice(0, 19) + "Z";
 
-    const commentLists = [
-      await api(`/repos/${repo}/issues/comments?since=${encodeURIComponent(since)}&per_page=100`),
-      await api(`/repos/${repo}/pulls/comments?since=${encodeURIComponent(since)}&per_page=100`),
+    const comments = [
+      ...await list(`/repos/${repo}/issues/comments?since=${encodeURIComponent(since)}&per_page=100`),
+      ...await list(`/repos/${repo}/pulls/comments?since=${encodeURIComponent(since)}&per_page=100`),
     ];
-    for (const comment of commentLists.flat()) {
-      await scanComment("comment", comment, comment.url || `/repos/${repo}/issues/comments/${comment.id}`);
+    for (const comment of comments) {
+      await scanComment("comment", comment, () => deleteComment(comment.url || `/repos/${repo}/issues/comments/${comment.id}`));
     }
 
-    const issues = await api(`/repos/${repo}/issues?since=${encodeURIComponent(since)}&state=all&per_page=100`);
+    const issues = await list(`/repos/${repo}/issues?since=${encodeURIComponent(since)}&state=all&per_page=100`);
     for (const issue of issues) {
-      if (shouldSkip(authorFromObject(issue))) continue;
-      await patchBody(issue.number, issue.body, issue.pull_request ? "pull request body" : "issue body");
+      await patchBody(issue, issue.pull_request ? "pull request body" : "issue body");
     }
 
     const search = await graphql(
-      "query($q:String!){search(query:$q,type:DISCUSSION,first:100){nodes{... on Discussion{id url body author{login} authorAssociation comments(first:100){nodes{id url body author{login} authorAssociation}}}}}}",
+      "query($q:String!){search(query:$q,type:DISCUSSION,first:100){nodes{... on Discussion{id url body author{__typename login} authorAssociation comments(first:100){nodes{id url body author{__typename login} authorAssociation}}}}}}",
       { q: `repo:${repo} updated:>=${cutoff.slice(0, 10)}` },
     );
     for (const discussion of search.search.nodes || []) {
-      if (discussion.authorAssociation && ["OWNER", "MEMBER", "COLLABORATOR"].includes(discussion.authorAssociation)) continue;
       await patchDiscussion(discussion, "discussion body");
       for (const comment of discussion.comments?.nodes || []) {
-        if (["OWNER", "MEMBER", "COLLABORATOR"].includes(comment.authorAssociation)) continue;
-        const hits = scan(comment.body || "", { repo });
-        if (!hits.length) continue;
-        for (const hit of hits) record("discussion comment", { login: comment.author?.login }, comment.url, hit.rule, comment.body);
-        if (!dryRun) await graphql("mutation($id:ID!){deleteDiscussionComment(input:{id:$id}){clientMutationId}}", { id: comment.id });
-        acted = true;
+        await scanComment("discussion comment", comment, () => deleteDiscussionComment(comment.id));
       }
     }
   }
 
   async function patchDiscussion(discussion, kind) {
-    if (shouldSkip(authorFromObject(discussion))) return;
-    const body = discussion.body || "";
-    const lines = body.split("\n");
-    let changed = false;
-    const safe = lines.map((line) => {
-      if (scan(line, { repo }).length) {
-        changed = true;
-        return "[removed by comment guard: unsafe command or link]";
-      }
-      return line;
-    }).join("\n");
-    if (!changed) return;
-    const hits = [...new Set(lines.flatMap((line) => scan(line, { repo }).map((item) => item.rule)))];
+    if (shouldSkip(discussion)) return;
+    const { hits, safe } = redact(discussion.body);
+    record(kind, discussion, discussion.html_url || discussion.url, hits, discussion.body);
+    if (safe === null) return;
     if (!dryRun) {
       await graphql("mutation($id:ID!,$body:String!){updateDiscussion(input:{discussionId:$id,body:$body}){discussion{id}}}", {
         id: discussion.node_id || discussion.id,
         body: safe,
       });
     }
-    for (const rule of hits) record(kind, authorFromObject(discussion), discussion.html_url || discussion.url, rule, body);
     acted = true;
   }
 

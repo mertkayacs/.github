@@ -1,3 +1,7 @@
+// Rules that are safe to act on. Every other rule is recorded only, so a
+// legitimate link is never removed.
+export const HIGH_RULES = new Set(["powershell-download-exec", "powershell-encoded", "shell-pipe-exec", "lolbin"]);
+
 export function scan(text, { repo } = {}) {
   if (!text || typeof text !== "string") return [];
 
@@ -5,31 +9,43 @@ export function scan(text, { repo } = {}) {
     .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/gu, "")
     .replace(/\s+/gu, " ")
     .trim();
-  const lower = normalized.toLowerCase();
   const hits = new Map();
   const add = (rule, match) => {
     if (!hits.has(rule)) hits.set(rule, match);
   };
 
-  const execWord = /\b(?:iex|invoke-expression)\b/i.test(normalized);
-  const fetchWord = /\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b/i.test(normalized) ||
-    /\b(?:system\.net\.)?webclient\b/i.test(normalized) ||
-    /\b(?:downloadstring|downloadfile)\b/i.test(normalized);
-  const hasFormatTrick = /\$?\(\s*"[^"]*"\s+-f\s*["'][^"']+["']\s*,/i.test(normalized) ||
-    /\["[^"]*"\s*\+\s*"[^"]*"\]/i.test(normalized);
-  if (execWord && (fetchWord || /syscache|https?:|\"?\{0\}/i.test(normalized) || hasFormatTrick)) {
-    add("powershell-download-exec", normalized.match(/\b(?:iex|invoke-expression)\b.{0,160}/i)?.[0] || "iex");
+  // iex only counts with a fetch word or string building close to it, so a
+  // plain mention (Elixir's `iex -S mix`, a link elsewhere) does not match.
+  const fetchWord = /\b(?:irm|iwr|invoke-restmethod|invoke-webrequest|webclient|downloadstring|downloadfile)\b/i;
+  const stringBuild = /["']\s*-f\s*["']|\[char\]|-join\b/i;
+  for (const exec of normalized.matchAll(/\b(?:iex|invoke-expression)\b/gi)) {
+    const near = normalized.slice(Math.max(0, exec.index - 200), exec.index + 200);
+    if (fetchWord.test(near) || stringBuild.test(near)) {
+      add("powershell-download-exec", normalized.slice(exec.index, exec.index + 160));
+      break;
+    }
   }
 
   const encoded = /(?:-enc(?:odedcommand)?|frombase64string)\b/i.test(normalized);
   const ps = /\b(?:powershell|pwsh)\b/i.test(normalized) || /\biex\b/i.test(normalized);
   if (encoded && ps) add("powershell-encoded", normalized.match(/.{0,80}(?:-enc(?:odedcommand)?|frombase64string).{0,80}/i)?.[0] || "-enc");
 
-  const pipeShell = /\b(?:curl|wget|fetch)\b[^\\n|]*\|\s*(?:sh|bash|zsh|python|node|perl)\b/i.test(normalized) ||
-    /\b(?:curl|wget)\b[\s\S]*\|\s*iex\b/i.test(normalized) ||
-    /(?:bash\s+<\s*\(\s*(?:curl|wget)\b|sh\s+-c\s*["']?\$\(\s*(?:curl|wget)\b)/i.test(normalized) ||
-    /\|\s*iex\b/i.test(normalized);
-  if (pipeShell) add("shell-pipe-exec", normalized.match(/(?:bash\s+<\s*\([^\\n]{0,160}|sh\s+-c\s*["']?\$\([^\\n]{0,160}|(?:curl|wget|fetch)[^\\n|]{0,160}\|[^\\n]{0,160}|\|\s*iex)/i)?.[0] || "| sh");
+  // Whitespace is already collapsed, so these also match a command split over lines.
+  const shell = "(?:sudo\\s+(?:-\\S+\\s+)*)?(?:sh|bash|zsh|python[\\d.]*|node|perl)\\b";
+  const pipeShell = [
+    new RegExp(`\\b(?:curl|wget)\\b[^|]{0,300}\\|\\s*${shell}`, "i"),
+    new RegExp(`\\bfetch\\b[^|]{0,300}https?:\\/\\/[^|]{0,300}\\|\\s*${shell}`, "i"),
+    /\b(?:curl|wget|irm|iwr|invoke-restmethod|invoke-webrequest)\b[^|]{0,300}\|\s*(?:iex|invoke-expression)\b/i,
+    /bash\s+<\s*\(\s*(?:curl|wget)\b.{0,160}/i,
+    /sh\s+-c\s*["']?\$\(\s*(?:curl|wget)\b.{0,160}/i,
+  ];
+  for (const pattern of pipeShell) {
+    const match = normalized.match(pattern);
+    if (match) {
+      add("shell-pipe-exec", match[0].slice(0, 160));
+      break;
+    }
+  }
 
   const lolbins = [
     /mshta\s+https?:/i,
@@ -46,6 +62,8 @@ export function scan(text, { repo } = {}) {
     }
   }
 
+  const shorteners = ["bit.ly", "tinyurl.com", "t.co", "goo.gl", "is.gd", "cutt.ly", "rebrand.ly", "shorturl.at", "rb.gy"];
+  const hostIs = (host, name) => host === name || host === `www.${name}`;
   const urlPattern = /https?:\/\/[^\s<>)\]}"']+/gi;
   for (const match of normalized.matchAll(urlPattern)) {
     let url = match[0].replace(/[.,;!?]+$/g, "");
@@ -72,26 +90,20 @@ export function scan(text, { repo } = {}) {
         ((host === "pastebin.com" || host === "paste.ee") && /\/raw(?:\/|$)/.test(path)) ||
         topDomains.includes(host.split(".").pop());
       if (isFileHost) add("file-host", url);
+
+      if (shorteners.some((name) => hostIs(host, name))) add("shortener", url);
+      if (["discord.gg", "t.me", "telegram.me"].some((name) => hostIs(host, name)) ||
+        (hostIs(host, "discord.com") && path.startsWith("/invite/"))) add("invite", url);
     } catch {}
   }
 
-  const shorteners = ["bit.ly", "tinyurl.com", "t.co", "goo.gl", "is.gd", "cutt.ly", "rebrand.ly", "shorturl.at", "rb.gy"];
-  for (const host of shorteners) {
-    if (new RegExp(`(?:https?:\\/\\/)?(?:www\\.)?${host.replace(".", "\\.")}(?:\\/|$)`, "i").test(normalized)) {
-      add("shortener", normalized.match(new RegExp(`(?:https?:\\/\\/)?(?:www\\.)?${host.replace(".", "\\.")}[^\\s]*`, "i"))?.[0] || host);
-      break;
-    }
-  }
-
-  const invites = [
-    /(?:https?:\/\/)?(?:www\.)?discord\.gg\//i,
-    /(?:https?:\/\/)?(?:www\.)?discord\.com\/invite\//i,
-    /(?:https?:\/\/)?(?:www\.)?t\.me\//i,
-    /(?:https?:\/\/)?(?:www\.)?telegram\.me\//i,
-  ];
-  if (invites.some((pattern) => pattern.test(normalized))) {
-    add("invite", normalized.match(/(?:https?:\/\/)?(?:www\.)?(?:discord\.gg\/|discord\.com\/invite\/|t\.me\/|telegram\.me\/)[^\s]*/i)?.[0] || "invite");
-  }
+  // Links written without a scheme. The left boundary keeps react.co or art.me from matching t.co or t.me.
+  const bare = normalized.replace(urlPattern, " ");
+  const bareLink = (names) => bare.match(new RegExp(`(?<![\\w.-])(?:www\\.)?(?:${names.join("|").replace(/\./g, "\\.")})\\/\\S*`, "i"))?.[0];
+  const bareShortener = bareLink(shorteners);
+  if (bareShortener) add("shortener", bareShortener);
+  const bareInvite = bareLink(["discord.gg", "discord.com/invite", "t.me", "telegram.me"]);
+  if (bareInvite) add("invite", bareInvite);
 
   return [...hits].map(([rule, match]) => ({ rule, match }));
 }
