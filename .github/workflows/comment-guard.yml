@@ -1,0 +1,20 @@
+name: Comment guard
+
+on:
+  workflow_call:
+
+jobs:
+  comment-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout guard
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: mertkayacs/.github
+          ref: v1
+          persist-credentials: false
+      - name: Run comment guard
+        run: node .guard/guard/guard.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
