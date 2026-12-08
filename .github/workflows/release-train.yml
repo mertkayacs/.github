@@ -1,0 +1,316 @@
+# Reusable release train built on release-please.
+#
+# mode "update"  keeps the release pull request in sync with the default branch.
+# mode "train"   runs CI on the release pull request and merges it when every
+#                required check is green, then tags, creates the GitHub release
+#                and starts the publish workflow. On a schedule it only acts in
+#                the repository's week of the two-week cycle (see RELEASES.md).
+# mode "dry-run" previews the next release and runs the publish workflow with
+#                dry_run=true. Nothing is merged, tagged or published.
+#
+# Merging uses the same gate as the Dependabot auto-merge: the base branch must
+# have a ruleset with required status checks, and all of them must pass.
+name: Release train
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: update, train or dry-run.
+        type: string
+        default: update
+      week:
+        description: Week of the two-week cycle this repository releases in (a or b). Empty means every week.
+        type: string
+        default: ''
+      ci-workflows:
+        description: Space-separated workflow files to run on the release pull request before merging. Each needs a workflow_dispatch trigger.
+        type: string
+        default: ''
+      publish-workflow:
+        description: Workflow file that publishes a tag. It is dispatched with the inputs tag and dry_run.
+        type: string
+        default: ''
+      publish-on-release:
+        description: Dispatch the publish workflow after a release. Turn off when the tag push already starts it.
+        type: boolean
+        default: true
+      pr-fixup:
+        description: Command run on the release branch after release-please updates it, for example "uv lock". Changes are committed back.
+        type: string
+        default: ''
+      setup-uv:
+        description: Install uv before running pr-fixup.
+        type: boolean
+        default: false
+      merge-method:
+        type: string
+        default: squash
+      ci-timeout-minutes:
+        type: number
+        default: 60
+    secrets:
+      token:
+        description: Optional token for release-please and the merge. Falls back to GITHUB_TOKEN.
+        required: false
+    outputs:
+      release_created:
+        value: ${{ jobs.release.outputs.release_created }}
+      tag_name:
+        value: ${{ jobs.release.outputs.tag_name }}
+      merged:
+        value: ${{ jobs.release.outputs.merged }}
+
+permissions: {}
+
+env:
+  RELEASE_PLEASE_VERSION: 17.12.0
+  # Monday of week "a" in the two-week cycle.
+  CYCLE_ANCHOR: "2026-12-14"
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      actions: write
+      checks: read
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.result.outputs.release_created }}
+      tag_name: ${{ steps.result.outputs.tag_name }}
+      merged: ${{ steps.merge.outputs.merged }}
+    steps:
+      - name: Plan
+        id: plan
+        env:
+          MODE: ${{ inputs.mode }}
+          WEEK: ${{ inputs.week }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          mode="$MODE"
+          case "$mode" in update|train|dry-run) ;; *) echo "::error::Unknown mode: $mode"; exit 1 ;; esac
+          if [ "$mode" = "train" ] && [ "$EVENT" = "schedule" ] && [ -n "$WEEK" ]; then
+            now=$(date -u +%s); anchor=$(date -u -d "$CYCLE_ANCHOR" +%s); d=$(( now - anchor ))
+            if [ "$d" -ge 0 ]; then w=$(( d / 604800 )); else w=$(( (d - 604799) / 604800 )); fi
+            if [ $(( (w % 2 + 2) % 2 )) -eq 0 ]; then current=a; else current=b; fi
+            if [ "$current" != "$WEEK" ]; then
+              echo "This is week $current; this repository releases in week $WEEK." | tee -a "$GITHUB_STEP_SUMMARY"
+              mode=update
+            fi
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "Mode: $mode" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check release-please config
+        run: |
+          jq empty release-please-config.json .release-please-manifest.json
+
+      - name: Preview the next release
+        if: steps.plan.outputs.mode == 'dry-run'
+        env:
+          GH_TOKEN: ${{ secrets.token || github.token }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          {
+            echo '### Release preview'
+            echo '```'
+            npx -y "release-please@$RELEASE_PLEASE_VERSION" release-pr --dry-run \
+              --token="$GH_TOKEN" --repo-url="$REPO" --target-branch="$BASE" 2>&1 | grep -v -i token || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          npx -y "release-please@$RELEASE_PLEASE_VERSION" release-pr --dry-run \
+            --token="$GH_TOKEN" --repo-url="$REPO" --target-branch="$BASE" > /dev/null
+
+      - name: Update the release pull request
+        id: rp
+        if: steps.plan.outputs.mode != 'dry-run'
+        uses: googleapis/release-please-action@21a2b05a5faf3c5fea4996318c611f7d506ce848 # v5.0.1
+        with:
+          token: ${{ secrets.token || github.token }}
+          target-branch: ${{ github.event.repository.default_branch }}
+
+      - name: Find the release pull request
+        id: pr
+        if: steps.plan.outputs.mode != 'dry-run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          pr=$(gh pr list -R "$REPO" --state open --base "$BASE" --label "autorelease: pending" \
+            --json number,headRefName,headRefOid,title --jq 'first // empty')
+          if [ -z "$pr" ]; then
+            echo "No release pull request is open. Nothing to release." >> "$GITHUB_STEP_SUMMARY"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "found=true"
+            echo "number=$(jq -r .number <<<"$pr")"
+            echo "branch=$(jq -r .headRefName <<<"$pr")"
+            echo "sha=$(jq -r .headRefOid <<<"$pr")"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release pull request: #$(jq -r .number <<<"$pr") $(jq -r .title <<<"$pr")" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        if: steps.pr.outputs.found == 'true' && inputs.pr-fixup != '' && inputs.setup-uv
+
+      - name: Fix up the release branch
+        id: fixup
+        if: steps.pr.outputs.found == 'true' && inputs.pr-fixup != ''
+        env:
+          GH_TOKEN: ${{ secrets.token || github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
+          FIXUP: ${{ inputs.pr-fixup }}
+        run: |
+          dir="$RUNNER_TEMP/release-branch"
+          git clone -q --branch "$BRANCH" "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "$dir"
+          cd "$dir"
+          bash -c "$FIXUP"
+          if git diff --quiet; then
+            echo "Release branch needs no fixup."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -qam "chore: update generated files for the release"
+            git push -q origin "HEAD:$BRANCH"
+            echo "Fixup committed to $BRANCH." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Run CI on the release pull request
+        if: steps.plan.outputs.mode == 'train' && steps.pr.outputs.found == 'true' && inputs.ci-workflows != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
+          SHA: ${{ steps.fixup.outputs.sha || steps.pr.outputs.sha }}
+          WORKFLOWS: ${{ inputs.ci-workflows }}
+          TIMEOUT: ${{ inputs.ci-timeout-minutes }}
+        run: |
+          start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          for wf in $WORKFLOWS; do
+            gh workflow run "$wf" -R "$REPO" --ref "$BRANCH"
+          done
+          deadline=$(( $(date +%s) + TIMEOUT * 60 ))
+          failed=0
+          for wf in $WORKFLOWS; do
+            id=""
+            while [ -z "$id" ]; do
+              [ "$(date +%s)" -lt "$deadline" ] || { echo "::error::$wf did not start."; exit 1; }
+              sleep 10
+              id=$(gh run list -R "$REPO" --workflow "$wf" --branch "$BRANCH" --event workflow_dispatch \
+                --json databaseId,headSha,createdAt \
+                --jq "[.[] | select(.headSha == \"$SHA\" and .createdAt >= \"$start\")] | first | .databaseId // empty")
+            done
+            while :; do
+              read -r status conclusion < <(gh run view "$id" -R "$REPO" --json status,conclusion --jq '"\(.status) \(.conclusion)"')
+              [ "$status" = "completed" ] && break
+              [ "$(date +%s)" -lt "$deadline" ] || { echo "::error::$wf timed out."; exit 1; }
+              sleep 30
+            done
+            echo "$wf: $conclusion" >> "$GITHUB_STEP_SUMMARY"
+            [ "$conclusion" = "success" ] || failed=1
+          done
+          [ "$failed" -eq 0 ] || { echo "::error::CI failed on the release pull request."; exit 1; }
+
+      - name: Merge the release pull request
+        id: merge
+        if: steps.plan.outputs.mode == 'train' && steps.pr.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.token || github.token }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.event.repository.default_branch }}
+          NUMBER: ${{ steps.pr.outputs.number }}
+          SHA: ${{ steps.fixup.outputs.sha || steps.pr.outputs.sha }}
+          METHOD: ${{ inputs.merge-method }}
+        run: |
+          mapfile -t required < <(gh api "repos/$REPO/rules/branches/$BASE" \
+            --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context] | unique | .[]')
+          if [ "${#required[@]}" -eq 0 ]; then
+            echo "::warning::No required status checks on $BASE, so the release pull request is left for a manual merge."
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          runs=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
+            --jq '[.check_runs[] | {name, conclusion, started_at}] | group_by(.name) | map(max_by(.started_at))')
+          missing=0
+          for ctx in "${required[@]}"; do
+            c=$(jq -r --arg n "$ctx" '.[] | select(.name == $n) | .conclusion // "pending"' <<<"$runs")
+            case "$c" in
+              success|skipped|neutral) echo "ok: $ctx" ;;
+              *) echo "::error::Required check \"$ctx\" is ${c:-missing} on $SHA."; missing=1 ;;
+            esac
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          gh pr merge "$NUMBER" -R "$REPO" "--$METHOD" --match-head-commit "$SHA"
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+          echo "Merged release pull request #$NUMBER." >> "$GITHUB_STEP_SUMMARY"
+          sleep 15
+
+      - name: Tag and create the GitHub release
+        id: rp2
+        if: steps.merge.outputs.merged == 'true'
+        uses: googleapis/release-please-action@21a2b05a5faf3c5fea4996318c611f7d506ce848 # v5.0.1
+        with:
+          token: ${{ secrets.token || github.token }}
+          target-branch: ${{ github.event.repository.default_branch }}
+          skip-github-pull-request: true
+
+      - name: Result
+        id: result
+        if: steps.plan.outputs.mode != 'dry-run'
+        env:
+          C1: ${{ steps.rp.outputs.release_created }}
+          T1: ${{ steps.rp.outputs.tag_name }}
+          C2: ${{ steps.rp2.outputs.release_created }}
+          T2: ${{ steps.rp2.outputs.tag_name }}
+        run: |
+          if [ "$C2" = "true" ]; then created=true; tag="$T2"
+          elif [ "$C1" = "true" ]; then created=true; tag="$T1"
+          else created=false; tag=""; fi
+          echo "release_created=$created" >> "$GITHUB_OUTPUT"
+          echo "tag_name=$tag" >> "$GITHUB_OUTPUT"
+          [ "$created" = "true" ] && echo "Released $tag." >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Start the publish workflow
+        if: inputs.publish-workflow != '' && (steps.plan.outputs.mode == 'dry-run' || (steps.result.outputs.release_created == 'true' && inputs.publish-on-release))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WORKFLOW: ${{ inputs.publish-workflow }}
+          MODE: ${{ steps.plan.outputs.mode }}
+          TAG: ${{ steps.result.outputs.tag_name }}
+          BASE: ${{ github.event.repository.default_branch }}
+          TIMEOUT: ${{ inputs.ci-timeout-minutes }}
+        run: |
+          if [ "$MODE" = "dry-run" ]; then ref="$BASE"; dry=true; else ref="$TAG"; dry=false; fi
+          start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          gh workflow run "$WORKFLOW" -R "$REPO" --ref "$ref" -f tag="$TAG" -f dry_run="$dry"
+          echo "Started $WORKFLOW on $ref (dry_run=$dry)." >> "$GITHUB_STEP_SUMMARY"
+          [ "$dry" = "true" ] || exit 0
+          # Wait for the dry run so this run reports the whole pipeline.
+          deadline=$(( $(date +%s) + TIMEOUT * 60 )); id=""
+          while [ -z "$id" ]; do
+            [ "$(date +%s)" -lt "$deadline" ] || { echo "::error::$WORKFLOW did not start."; exit 1; }
+            sleep 10
+            id=$(gh run list -R "$REPO" --workflow "$WORKFLOW" --event workflow_dispatch --json databaseId,createdAt \
+              --jq "[.[] | select(.createdAt >= \"$start\")] | first | .databaseId // empty")
+          done
+          while :; do
+            read -r status conclusion < <(gh run view "$id" -R "$REPO" --json status,conclusion --jq '"\(.status) \(.conclusion)"')
+            [ "$status" = "completed" ] && break
+            [ "$(date +%s)" -lt "$deadline" ] || { echo "::error::$WORKFLOW timed out."; exit 1; }
+            sleep 30
+          done
+          echo "$WORKFLOW dry run: $conclusion (run $id)" >> "$GITHUB_STEP_SUMMARY"
+          [ "$conclusion" = "success" ]
