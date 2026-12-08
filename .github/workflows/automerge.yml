@@ -1,0 +1,55 @@
+# Reusable auto-merge for Dependabot and Renovate. Enables auto-merge on patch
+# and minor updates so they merge only after required checks pass. Major
+# updates and pull requests from anyone else are left for manual review.
+# Also runs on this repository's own pull requests.
+name: Auto-merge dependency updates
+
+on:
+  workflow_call:
+    inputs:
+      merge-method:
+        type: string
+        default: squash
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions: {}
+
+jobs:
+  automerge:
+    if: github.event.pull_request.user.login == 'dependabot[bot]' || github.event.pull_request.user.login == 'renovate[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - id: dependabot
+        if: github.event.pull_request.user.login == 'dependabot[bot]'
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+      - name: Classify update
+        id: update
+        env:
+          DEPENDABOT_TYPE: ${{ steps.dependabot.outputs.update-type }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          type="$DEPENDABOT_TYPE"
+          if [ -z "$type" ]; then
+            case ",$LABELS," in
+              *,major,*) type=major ;;
+              *,minor,*|*,patch,*|*,digest,*|*,pin,*) type=minor ;;
+              *) type=unknown ;;
+            esac
+          fi
+          case "$type" in
+            version-update:semver-patch|version-update:semver-minor|minor) echo "eligible=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "eligible=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+          echo "Update type: ${type}"
+      - name: Enable auto-merge
+        if: steps.update.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          METHOD: ${{ inputs.merge-method || 'squash' }}
+        run: gh pr merge --auto "--$METHOD" "$PR_URL"

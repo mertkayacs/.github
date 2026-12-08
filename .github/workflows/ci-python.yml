@@ -1,0 +1,80 @@
+# Reusable Python CI: ruff and pytest on a version matrix.
+name: Python CI
+
+on:
+  workflow_call:
+    inputs:
+      python-versions:
+        description: JSON list of Python versions.
+        type: string
+        default: '["3.11", "3.12", "3.13"]'
+      install:
+        description: Command that installs the package and test dependencies.
+        type: string
+        default: python -m pip install -e ".[test]"
+      test:
+        description: Test command. Empty skips the test job.
+        type: string
+        default: python -m pytest -q
+      ruff:
+        description: Run ruff check.
+        type: boolean
+        default: true
+      ruff-args:
+        type: string
+        default: check .
+      working-directory:
+        type: string
+        default: .
+      allow-test-failure:
+        description: Report test failures without failing the workflow.
+        type: boolean
+        default: false
+      allow-lint-failure:
+        description: Report lint failures without failing the workflow.
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  lint:
+    if: inputs.ruff
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: ${{ inputs.allow-lint-failure }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - run: uvx ruff ${{ inputs.ruff-args }} --output-format=github
+
+  test:
+    if: inputs.test != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: ${{ inputs.allow-test-failure }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(inputs.python-versions) }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: ${{ inputs.install }}
+      - run: ${{ inputs.test }}

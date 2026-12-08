@@ -1,0 +1,49 @@
+# Reusable Node CI: install, then run one command on a version matrix.
+name: Node CI
+
+on:
+  workflow_call:
+    inputs:
+      node-versions:
+        description: JSON list of Node versions.
+        type: string
+        default: '["22", "24"]'
+      install:
+        type: string
+        default: npm ci
+      run:
+        description: Check command, for example "npm test".
+        type: string
+        default: npm test
+      working-directory:
+        type: string
+        default: .
+      allow-failure:
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: ${{ inputs.allow-failure }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(inputs.node-versions) }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: ${{ inputs.install }}
+      - run: ${{ inputs.run }}

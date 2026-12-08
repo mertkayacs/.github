@@ -1,0 +1,65 @@
+# Reusable weekly lint autofix. Applies safe fixes only and opens a pull
+# request; it never pushes to the default branch.
+name: Lint autofix
+
+on:
+  workflow_call:
+    inputs:
+      language:
+        description: python or node.
+        type: string
+        default: python
+      fix:
+        description: Fix command. Defaults to "ruff check --fix" for Python and "npm run lint -- --fix" for Node.
+        type: string
+        default: ''
+      working-directory:
+        type: string
+        default: .
+    secrets:
+      token:
+        description: Optional token so the pull request triggers CI. Falls back to GITHUB_TOKEN.
+        required: false
+
+permissions: {}
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: inputs.language == 'python'
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - if: inputs.language == 'node'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Apply fixes
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          LANGUAGE: ${{ inputs.language }}
+          FIX: ${{ inputs.fix }}
+        run: |
+          if [ -n "$FIX" ]; then
+            bash -c "$FIX" || true
+          elif [ "$LANGUAGE" = "python" ]; then
+            uvx ruff check --fix --exit-zero .
+          else
+            npm ci
+            npm run lint -- --fix || true
+          fi
+      - uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          token: ${{ secrets.token || github.token }}
+          branch: chore/lint-autofix
+          delete-branch: true
+          commit-message: "style: apply automatic lint fixes"
+          title: "style: apply automatic lint fixes"
+          body: Safe lint fixes applied by the weekly autofix workflow.
+          labels: lint
