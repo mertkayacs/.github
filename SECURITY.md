@@ -1,10 +1,14 @@
 # Security policy
 
+## Supported versions
+
+Security fixes go into the latest release and the default branch.
+
 ## Reporting a vulnerability
 
-Please report security problems privately through **Report a vulnerability** on this repository's Security tab. Do not open a public issue for them.
+Please report security problems privately through **Report a vulnerability** on the repository's Security tab. Do not open a public issue for them.
 
-Include what you found, how to reproduce it, and which version or commit you tested. I will reply as soon as I can and keep you updated until it is fixed.
+Include what you found, how to reproduce it, and which version or commit you tested. I will reply as soon as I can, usually within a few days, and keep you updated until it is fixed. Once a fix is out, the advisory is published with credit to you unless you prefer otherwise.
 
 ## Suspicious comments
 
