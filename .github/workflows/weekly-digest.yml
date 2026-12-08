@@ -1,0 +1,74 @@
+# Weekly maintainer digest across all projects. Opens or updates one issue in
+# this repository. Reads public data only, so GITHUB_TOKEN is enough.
+name: Weekly digest
+
+on:
+  schedule:
+    - cron: "0 7 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: weekly-digest
+  cancel-in-progress: false
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPOS: >-
+        EschatiaLabs/Deixis mertkayacs/reevesagents mertkayacs/xdfdet mertkayacs/ultramod
+        mertkayacs/postkitty mertkayacs/jevalt mertkayacs/tholos mertkayacs/jevoss
+        mertkayacs/gmail-cleaner-ai mertkayacs/reevesagents-skill mertkayacs/MyArchRice
+        mertkayacs/homebrew-reevesagents mertkayacs/.github
+      TITLE: Weekly maintainer digest
+    steps:
+      - name: Build the digest
+        run: |
+          set -euo pipefail
+          since=$(date -u -d '7 days ago' +%F)
+          review=""; ready=""; issues=""; failing=""
+          for repo in $REPOS; do
+            prs=$(gh pr list -R "$repo" --state open --limit 100 \
+              --json number,title,url,isDraft,author,reviewDecision,labels,statusCheckRollup)
+            green='([.statusCheckRollup[]? | (.conclusion // .state // "PENDING")] | all(. == "SUCCESS" or . == "SKIPPED" or . == "NEUTRAL"))'
+            readyq=".[] | select(.isDraft | not) | select((.reviewDecision == \"APPROVED\" or ([.labels[].name] | index(\"review: ready\"))) and $green)"
+            ready+=$(jq -r --arg r "$repo" "$readyq | \"- [\(\$r)#\(.number)](\(.url)) \(.title) (@\(.author.login))\"" <<<"$prs")$'\n'
+            review+=$(jq -r --arg r "$repo" ".[] | select(.isDraft | not) | select(.reviewDecision != \"APPROVED\") | select(([.labels[].name] | index(\"review: ready\")) and $green | not) | select(.title | startswith(\"chore(\") and contains(\"release \") | not) | \"- [\(\$r)#\(.number)](\(.url)) \(.title) (@\(.author.login))\(if ([.labels[].name] | index(\"review: needs-maintainer\")) then \" · needs maintainer\" else \"\" end)\"" <<<"$prs")$'\n'
+            issues+=$(gh issue list -R "$repo" --state open --limit 50 --search "created:>=$since" \
+              --json number,title,url,labels \
+              --jq ".[] | \"- [$repo#\(.number)](\(.url)) \(.title)\(if (.labels | length) > 0 then \" · \" + ([.labels[].name] | join(\", \")) else \"\" end)\"")$'\n'
+            branch=$(gh api "repos/$repo" --jq .default_branch)
+            failing+=$(gh run list -R "$repo" --branch "$branch" --limit 40 \
+              --json workflowName,conclusion,status,url,createdAt \
+              --jq "[.[] | select(.status == \"completed\")] | group_by(.workflowName) | map(max_by(.createdAt)) | .[] | select(.conclusion == \"failure\") | \"- $repo: [\(.workflowName)](\(.url))\"")$'\n'
+          done
+          section() { local body; body=$(sed '/^$/d' <<<"$2"); echo "## $1"; echo; echo "${body:-None.}"; echo; }
+          {
+            echo "Updated $(date -u '+%Y-%m-%d %H:%M UTC') by the [weekly digest](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/workflows/weekly-digest.yml)."
+            echo
+            section "Ready to merge (approved or ready, checks green)" "$ready"
+            section "Needs review" "$review"
+            section "New issues this week" "$issues"
+            section "Failing default-branch CI" "$failing"
+          } > digest.md
+          cat digest.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Open or update the digest issue
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          n=$(gh issue list -R "$REPO" --state open --author "app/github-actions" --search "\"$TITLE\" in:title" \
+            --json number,title --jq "[.[] | select(.title == \"$TITLE\")] | first | .number // empty")
+          if [ -n "$n" ]; then
+            gh issue edit "$n" -R "$REPO" --body-file digest.md >/dev/null
+            gh issue comment "$n" -R "$REPO" --body "Digest updated for the week of $(date -u +%F)." >/dev/null
+          else
+            n=$(gh issue create -R "$REPO" --title "$TITLE" --body-file digest.md --assignee mertkayacs | grep -o '[0-9]*$')
+          fi
+          echo "Digest: ${GITHUB_SERVER_URL}/${REPO}/issues/$n" >> "$GITHUB_STEP_SUMMARY"

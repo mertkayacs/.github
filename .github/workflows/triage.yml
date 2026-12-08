@@ -1,0 +1,89 @@
+# Reusable issue triage. Welcomes first-time issue authors and runs stale
+# handling: needs-info issues close after 30 quiet days, pull requests with
+# requested changes close after 60. Issue forms apply the other labels.
+name: Triage
+
+on:
+  workflow_call:
+    inputs:
+      exempt-labels:
+        type: string
+        default: "priority: critical,priority: high,security,good first issue,help wanted"
+
+permissions: {}
+
+jobs:
+  welcome:
+    if: github.event_name == 'issues' && github.event.action == 'opened'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Welcome a first issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+          AUTHOR: ${{ github.event.issue.user.login }}
+          AUTHOR_TYPE: ${{ github.event.issue.user.type }}
+          ASSOC: ${{ github.event.issue.author_association }}
+        run: |
+          set -euo pipefail
+          case "$ASSOC" in OWNER|MEMBER|COLLABORATOR) exit 0 ;; esac
+          [ "$AUTHOR_TYPE" != "Bot" ] || exit 0
+          count=$(gh issue list -R "$REPO" --state all --author "$AUTHOR" --limit 5 --json number --jq 'length')
+          [ "$count" -le 1 ] || exit 0
+          gh issue comment "$NUMBER" -R "$REPO" --body "Thanks for opening your first issue here, @$AUTHOR! A maintainer will triage it soon. If we need more details, we'll add the \`needs-info\` label and ask below."
+
+  stale:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Sync the changes requested label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh pr list -R "$REPO" --state open --limit 200 --json number,reviewDecision,labels \
+            --jq '.[] | "\(.number) \(.reviewDecision) \([.labels[].name] | index("changes requested") != null)"' |
+          while read -r n decision labeled; do
+            if [ "$decision" = "CHANGES_REQUESTED" ] && [ "$labeled" = "false" ]; then
+              gh pr edit "$n" -R "$REPO" --add-label "changes requested" >/dev/null
+            elif [ "$decision" != "CHANGES_REQUESTED" ] && [ "$labeled" = "true" ]; then
+              gh pr edit "$n" -R "$REPO" --remove-label "changes requested" >/dev/null
+            fi
+          done
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          only-issue-labels: needs-info
+          days-before-issue-stale: 23
+          days-before-issue-close: 7
+          stale-issue-label: stale
+          stale-issue-message: >
+            This issue is still waiting for the details we asked for. It will
+            close in 7 days unless there is an update.
+          close-issue-message: >
+            Closing this for now since we couldn't get the details we needed.
+            Thanks for the report. Comment with the missing information and
+            we'll reopen it.
+          only-pr-labels: changes requested
+          days-before-pr-stale: 60
+          days-before-pr-close: 14
+          stale-pr-label: stale
+          stale-pr-message: >
+            This pull request has been waiting on the requested changes for 60
+            days. It will close in 14 days unless it is updated.
+          close-pr-message: >
+            Closing this pull request after a long pause. Thanks for the work.
+            Feel free to reopen it once the requested changes are in.
+          exempt-issue-labels: ${{ inputs.exempt-labels }}
+          exempt-pr-labels: ${{ inputs.exempt-labels }}
+          exempt-draft-pr: true
+          remove-stale-when-updated: true
+          operations-per-run: 100

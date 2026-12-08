@@ -1,0 +1,88 @@
+# Reusable pull request guard. Labels a pull request by risk and size and greets
+# first-time contributors with one comment. It never checks out or runs pull
+# request code, so callers may use pull_request_target. It never approves or merges.
+name: PR guard
+
+on:
+  workflow_call:
+    inputs:
+      extra-sensitive-paths:
+        description: Extra extended regex for paths that need a maintainer review.
+        type: string
+        default: ''
+
+permissions: {}
+
+jobs:
+  guard:
+    # Dependabot events get a read-only token; its PRs are handled by auto-merge.
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Label and greet
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+          ASSOC: ${{ github.event.pull_request.author_association }}
+          EXTRA: ${{ inputs.extra-sensitive-paths }}
+        run: |
+          set -euo pipefail
+          files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" \
+            --jq '.[] | "\(.additions + .deletions)\t\(.filename)"')
+          re='^\.github/(workflows|actions)/|(^|/)CODEOWNERS$|^\.github/dependabot\.ya?ml$|(^|/)renovate\.json5?$|(^|/)(release-please-config|\.release-please-manifest)\.json$'
+          re+='|(^|/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|\.npmrc|\.yarnrc(\.yml)?)$'
+          re+='|(^|/)(pyproject\.toml|uv\.lock|poetry\.lock|Pipfile(\.lock)?|requirements[^/]*\.(txt|in)|setup\.(py|cfg)|MANIFEST\.in)$'
+          re+='|(^|/)(Cargo\.(toml|lock)|go\.(mod|sum)|Gemfile(\.lock)?)$'
+          re+='|(^|/)(Dockerfile[^/]*|Containerfile|[^/]*compose[^/]*\.ya?ml|\.dockerignore)$'
+          re+='|(^|/)(action\.ya?ml|server\.json|plugin\.(json|ya?ml)|install\.(sh|ps1)|Makefile)$|^Formula/|(^|/)scripts/[^/]*(publish|release|install)'
+          [ -n "$EXTRA" ] && re+="|$EXTRA"
+          sensitive=$(cut -f2 <<<"$files" | grep -E "$re" || true)
+          lines=$(awk -F'\t' '{s += $1} END {print s + 0}' <<<"$files")
+          if   [ "$lines" -lt 10 ];   then size=XS
+          elif [ "$lines" -lt 50 ];   then size=S
+          elif [ "$lines" -lt 250 ];  then size=M
+          elif [ "$lines" -lt 1000 ]; then size=L
+          else size=XL; fi
+
+          current=$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name')
+          drop() { grep -qxF "$1" <<<"$current" && gh api -X DELETE "repos/$REPO/issues/$PR/labels/$(jq -rn --arg l "$1" '$l|@uri')" >/dev/null || true; }
+          if [ -n "$sensitive" ]; then add="review: needs-maintainer"; drop "review: ready"
+          else add="review: ready"; drop "review: needs-maintainer"; fi
+          for s in XS S M L XL; do [ "$s" = "$size" ] || drop "size: $s"; done
+          gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=$add" -f "labels[]=size: $size" >/dev/null
+          {
+            echo "### PR guard"
+            echo "- Label: \`$add\`, \`size: $size\` ($lines changed lines)"
+            [ -z "$sensitive" ] || { echo "- Sensitive paths:"; sed 's/^/  - /' <<<"$sensitive"; }
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          case "$ASSOC" in FIRST_TIME_CONTRIBUTOR|FIRST_TIMER|NONE) ;; *) exit 0 ;; esac
+          [ "$AUTHOR_TYPE" != "Bot" ] || exit 0
+          guide=$(gh api "repos/$REPO/community/profile" --jq '.files.contributing.html_url // empty' 2>/dev/null || true)
+          [ -n "$guide" ] || guide="https://github.com/$REPO"
+          marker='<!-- pr-guard -->'
+          body="$marker
+          Thanks for your first pull request, @$AUTHOR! Please check the [contributing guide]($guide) if you haven't already.
+          CI for first-time contributors starts once a maintainer approves the run, and a maintainer will review the changes."
+          if [ -n "$sensitive" ]; then
+            body+="
+
+          This pull request changes files that always need a maintainer review:
+          $(head -n 10 <<<"$sensitive" | sed 's/^/- `/; s/$/`/')"
+          fi
+          body=$(sed 's/^          //' <<<"$body")
+          id=$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -f body="$body" >/dev/null
+          else
+            gh api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null
+          fi
