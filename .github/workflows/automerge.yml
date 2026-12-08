@@ -20,10 +20,29 @@ jobs:
     if: github.event.pull_request.user.login == 'dependabot[bot]' || github.event.pull_request.user.login == 'renovate[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: automerge-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     permissions:
       contents: write
       pull-requests: write
     steps:
+      # Auto-merge merges immediately when a branch has no required checks, so
+      # act only where a ruleset requires status checks on the base branch.
+      - name: Require status checks on the base branch
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+        run: |
+          count="$(gh api "repos/$REPO/rules/branches/$BASE" --jq '[.[] | select(.type == "required_status_checks")] | length')"
+          if [ "$count" -gt 0 ]; then
+            echo "protected=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "protected=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No required status checks on $BASE, skipping auto-merge."
+          fi
       - id: dependabot
         if: github.event.pull_request.user.login == 'dependabot[bot]'
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
@@ -47,7 +66,7 @@ jobs:
           esac
           echo "Update type: ${type}"
       - name: Enable auto-merge
-        if: steps.update.outputs.eligible == 'true'
+        if: steps.guard.outputs.protected == 'true' && steps.update.outputs.eligible == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
