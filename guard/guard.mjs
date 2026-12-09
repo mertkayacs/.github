@@ -3,7 +3,8 @@ import { HIGH_RULES, scan } from "./patterns.mjs";
 
 const apiRoot = "https://api.github.com";
 const NOTICE = "[removed by comment guard: unsafe command or link]";
-const TRUSTED = ["OWNER", "MEMBER", "COLLABORATOR"];
+// Collaborators are scanned too: triage access is given to outside contributors.
+const TRUSTED = ["OWNER", "MEMBER"];
 const isHigh = (hit) => HIGH_RULES.has(hit.rule);
 
 export function defang(text) {
