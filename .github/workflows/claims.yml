@@ -1,0 +1,58 @@
+name: Claims
+
+on:
+  workflow_call:
+    inputs:
+      dry_run:
+        description: Log actions without writing to GitHub
+        required: false
+        type: boolean
+        default: false
+      limit:
+        description: Maximum open assignments per contributor
+        required: false
+        type: number
+        default: 2
+      hours:
+        description: Hours allowed to open a pull request
+        required: false
+        type: number
+        default: 48
+      rule_start:
+        description: Earliest time from which claim deadlines apply
+        required: false
+        type: string
+        default: "2026-12-12T00:00:00Z"
+      owners:
+        description: Comma-separated repository owners included in the limit
+        required: false
+        type: string
+        default: "mertkayacs,EschatiaLabs"
+      maintainers:
+        description: Comma-separated logins exempt from claim rules
+        required: false
+        type: string
+        default: "mertkayacs,demirciberk"
+
+jobs:
+  claims:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout claims bot
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mertkayacs/.github
+          ref: v1
+          persist-credentials: false
+          path: .claims
+      - name: Run claims bot
+        run: node .claims/claims/claims.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          LIMIT: ${{ inputs.limit }}
+          HOURS: ${{ inputs.hours }}
+          RULE_START: ${{ inputs.rule_start }}
+          OWNERS: ${{ inputs.owners }}
+          MAINTAINERS: ${{ inputs.maintainers }}
