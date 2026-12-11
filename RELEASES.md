@@ -42,6 +42,7 @@ Everything runs on GitHub Actions with `GITHUB_TOKEN`. No external services or p
 | [Release train](.github/workflows/release-train.yml) | `release-please.yml` in each repository | Keeps the release pull request current and ships it on the schedule above |
 | [PR guard](.github/workflows/pr-guard.yml) | `community.yml` in each repository | Labels pull requests `review: ready` or `review: needs-maintainer` (workflows, release config, manifests, lockfiles, publish files, Dockerfiles, CODEOWNERS) and by size; greets first-time contributors. Never approves or merges. |
 | [Triage](.github/workflows/triage.yml) | `community.yml` in each repository | Welcomes first issues. Closes `needs-info` issues after 30 quiet days and pull requests waiting on requested changes after 60 + 14 days. Priority, security, good first issue and help wanted items are exempt. |
+| [Claims bot](.github/workflows/claims.yml) | `claims-caller.yml` in each repository | Assigns eligible issues on request, limits contributors to two open assignments and releases claims with no pull request after 48 hours. |
 | [Auto-merge](.github/workflows/automerge.yml) | `automerge.yml` in each repository | Merges Dependabot patch and minor updates once required checks pass. Skips when the base branch has no required checks. |
 | [Weekly digest](.github/workflows/weekly-digest.yml) | this repository | Every Monday 07:00 UTC, updates the "Weekly maintainer digest" issue: PRs to review, PRs ready to merge, new issues and failing CI. |
 
