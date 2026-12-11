@@ -6,7 +6,7 @@ Thanks for helping. This guide applies to every repository under [mertkayacs](ht
 
 - [`good first issue`](https://github.com/issues?q=is%3Aopen+is%3Aissue+org%3Amertkayacs+label%3A%22good+first+issue%22) issues are small and come with the files to look at and a clear "done when".
 - `help wanted` issues are bigger but scoped and ready to pick up.
-- Comment on an issue before you start, so two people do not work on the same thing. If you stop, say so and it goes back to the pool.
+- To take an issue, comment `/claim` on it. The first claim gets it and a bot assigns it to you. You can hold two assigned issues at a time across all of our projects, and you have 48 hours to open a pull request (a draft is fine) before the issue goes back to the pool. Comment `/unclaim` if you stop.
 - Issues labelled `triage` or `status: needs-info` are not ready yet.
 - A bug fix or a small change can go straight to a pull request. For anything bigger, open an issue first and wait for `status: accepted` before you write code.
 
