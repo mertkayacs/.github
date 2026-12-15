@@ -136,7 +136,7 @@ jobs:
       - name: Update the release pull request
         id: rp
         if: steps.plan.outputs.mode != 'dry-run'
-        uses: googleapis/release-please-action@21a2b05a5faf3c5fea4996318c611f7d506ce848 # v5.0.1
+        uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
         with:
           token: ${{ secrets.token || github.token }}
           target-branch: ${{ github.event.repository.default_branch }}
@@ -164,7 +164,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Release pull request: #$(jq -r .number <<<"$pr") $(jq -r .title <<<"$pr")" >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: steps.pr.outputs.found == 'true' && inputs.setup-uv
 
       - name: Fix up the release branch
@@ -273,7 +273,7 @@ jobs:
       - name: Tag and create the GitHub release
         id: rp2
         if: steps.merge.outputs.merged == 'true'
-        uses: googleapis/release-please-action@21a2b05a5faf3c5fea4996318c611f7d506ce848 # v5.0.1
+        uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
         with:
           token: ${{ secrets.token || github.token }}
           target-branch: ${{ github.event.repository.default_branch }}
