@@ -8,7 +8,7 @@ Thanks for helping. This guide applies to every repository under [mertkayacs](ht
 - `help wanted` issues are bigger but scoped and ready to pick up.
 - To take an issue, comment `/claim` on it. The first claim gets it and a bot assigns it to you. You can hold two assigned issues at a time across all of our projects, and you have 48 hours to open a pull request (a draft is fine) before the issue goes back to the pool. Comment `/unclaim` if you stop.
 - Issues labelled `triage` or `status: needs-info` are not ready yet.
-- A bug fix or a small change can go straight to a pull request. For anything bigger, open an issue first and wait for `status: accepted` before you write code.
+- A bug fix or a small change can go straight to a pull request. Big pull requests are welcome too, including a complete feature with its tests and docs. For work that size, open an issue first so we can agree on the approach before you put in the hours.
 
 ## Set up
 
@@ -29,7 +29,7 @@ Common types are `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `build`, `ci
 
 ## Pull requests
 
-- One topic per pull request. If it mixes unrelated changes, I will ask you to split it.
+- Pull requests of any size are welcome. Keep unrelated changes in separate pull requests, so one open question doesn't hold up the rest.
 - Add or update tests for every behaviour change, and run the repository's checks before you push.
 - Update the docs when behaviour changes.
 - Give the pull request a Conventional Commits title. It becomes the commit message when the pull request is squash-merged.
