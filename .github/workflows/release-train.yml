@@ -136,7 +136,7 @@ jobs:
       - name: Update the release pull request
         id: rp
         if: steps.plan.outputs.mode != 'dry-run'
-        uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
+        uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         with:
           token: ${{ secrets.token || github.token }}
           target-branch: ${{ github.event.repository.default_branch }}
@@ -273,7 +273,7 @@ jobs:
       - name: Tag and create the GitHub release
         id: rp2
         if: steps.merge.outputs.merged == 'true'
-        uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
+        uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         with:
           token: ${{ secrets.token || github.token }}
           target-branch: ${{ github.event.repository.default_branch }}
