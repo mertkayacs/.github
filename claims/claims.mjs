@@ -34,7 +34,7 @@ function includesIntent(body, intents) {
   const text = normalized(body);
   return intents.some((intent) => {
     if (!intent.startsWith("/")) return text.includes(intent);
-    return new RegExp(`(^|\\s)${intent.replace("/", "\\/")}(?=$|\\s|[.,!?])`).test(text);
+    return new RegExp(`(^|\\s|program files\\/git)${intent.replace("/", "\\/")}(?=$|\\s|[.,!?])`).test(text);
   });
 }
 
