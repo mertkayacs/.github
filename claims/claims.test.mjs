@@ -80,6 +80,10 @@ test("detects every claim and unclaim intent without matching negatives", () => 
   for (const phrase of UNCLAIM_INTENTS) {
     assert.equal(detectIntent(`Please, ${phrase}.`), "unclaim", phrase);
   }
+  // Git Bash on Windows rewrites a leading slash into its install path.
+  assert.equal(detectIntent("C:/Program Files/Git/claim"), "claim");
+  assert.equal(detectIntent("C:/Program Files/Git/unclaim"), "unclaim");
+  assert.equal(detectIntent("see docs/claim"), null);
   for (const body of ["I can't work on this", "Could you clarify the expected result?", "Is anyone assigned?"]) {
     assert.equal(detectIntent(body), null, body);
   }
