@@ -72,6 +72,36 @@ function isOpenOrMerged(pullRequest) {
   return pullRequest?.state === "open" || Boolean(pullRequest?.merged_at || pullRequest?.pull_request?.merged_at);
 }
 
+function repositoryOf(pullRequest) {
+  const apiMatch = String(pullRequest?.repository_url || "").match(/\/repos\/([^/]+\/[^/]+)$/);
+  if (apiMatch) return apiMatch[1];
+  try {
+    const parts = new URL(pullRequest.html_url).pathname.split("/").filter(Boolean);
+    if (parts.length >= 4 && parts[2] === "pull") return `${parts[0]}/${parts[1]}`;
+  } catch {
+    // No usable URL, so the pull request repository stays unknown.
+  }
+  return null;
+}
+
+// A cross-reference only means the issue was mentioned somewhere in the pull
+// request thread. It blocks a claim only when the pull request description
+// uses a GitHub closing keyword for this issue, e.g. "Fixes #7" in the same
+// repository or "Closes owner/repo#7" from another repository. A bare "#7"
+// in another repository refers to that repository's issue, not this one.
+function closesIssue(pullRequest, repo, issueNumber) {
+  const body = String(pullRequest?.body || "");
+  const pullRequestRepo = repositoryOf(pullRequest);
+  const pattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:\s*:\s*|\s+)(?:https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)|([\w.-]+)\/([\w.-]+)#(\d+)|#(\d+))(?![\w-])/gi;
+  for (const match of body.matchAll(pattern)) {
+    const referencedRepo = match[1] ? `${match[1]}/${match[2]}` : match[4] ? `${match[4]}/${match[5]}` : pullRequestRepo;
+    const referencedNumber = Number(match[3] || match[6] || match[7]);
+    if (referencedNumber !== issueNumber) continue;
+    if (!referencedRepo || normalized(referencedRepo) === normalized(repo)) return true;
+  }
+  return false;
+}
+
 function issueLink(issue) {
   let name = `#${issue.number}`;
   try {
@@ -217,10 +247,30 @@ export async function handleEvent(payload, env = process.env, fetchImpl = global
     }
 
     const events = await timeline(issue.number);
-    const existingPullRequest = events
+    const candidates = events
       .filter((event) => event.event === "cross-referenced")
       .map(pullRequestFromEvent)
-      .find((pullRequest) => pullRequest?.state === "open" && normalized(loginOf(pullRequest)) !== loginKey);
+      .filter((pullRequest) => pullRequest?.state === "open" && normalized(loginOf(pullRequest)) !== loginKey);
+    let existingPullRequest;
+    for (const candidate of candidates) {
+      let pullRequest = candidate;
+      // Timeline events normally carry the description. Fetch it only when
+      // the event omitted the body, so a closing pull request still counts.
+      if (pullRequest.body === undefined) {
+        const pullRequestRepo = repositoryOf(pullRequest);
+        if (pullRequestRepo && pullRequest.number) {
+          try {
+            pullRequest = { ...pullRequest, ...await api(`/repos/${pullRequestRepo}/pulls/${pullRequest.number}`) };
+          } catch {
+            // Without a description there is no closing keyword to block on.
+          }
+        }
+      }
+      if (closesIssue(pullRequest, repo, issue.number)) {
+        existingPullRequest = pullRequest;
+        break;
+      }
+    }
 
     if (existingPullRequest) {
       if (await markerExists(issue.number, takenMarker)) return false;
