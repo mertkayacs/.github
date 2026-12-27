@@ -129,17 +129,92 @@ test("replies once when an issue is assigned to someone else", async () => {
   assert.ok(!calls.some((call) => call.url.pathname.endsWith("/assignees")));
 });
 
+function crossReferencedPullRequest(overrides = {}) {
+  return [{
+    event: "cross-referenced",
+    source: {
+      issue: {
+        number: 19,
+        state: "open",
+        html_url: "https://github.com/acme/project/pull/19",
+        pull_request: {},
+        user: { login: "bob" },
+        ...overrides,
+      },
+    },
+  }];
+}
+
 test("replies with an existing open pull request by another contributor", async () => {
   const calls = [];
-  const timeline = [{
-    event: "cross-referenced",
-    source: { issue: { number: 19, state: "open", html_url: "https://github.com/acme/project/pull/19", pull_request: {}, user: { login: "bob" } } },
-  }];
+  const timeline = crossReferencedPullRequest({ body: "Fixes #7" });
   await handleEvent(payload("/claim"), env(), mockFetch(calls, standardHandler({ timeline })));
 
   const reply = calls.find((call) => call.method === "POST" && call.url.pathname.endsWith("/comments"));
   assert.match(requestBody(reply).body, /pull request \(#19\).*@bob/);
   assert.ok(!calls.some((call) => call.url.pathname === "/search/issues"));
+  assert.ok(!calls.some((call) => call.url.pathname.endsWith("/assignees")));
+});
+
+test("a plain mention in an open pull request does not block a claim", async () => {
+  const bodies = [
+    "Related to #7, follow-up work",
+    "Fixes #8 and mentions #7",
+    "Fixes acme/other#7",
+  ];
+  for (const body of bodies) {
+    const calls = [];
+    const timeline = crossReferencedPullRequest({ body });
+    const acted = await handleEvent(payload("/claim"), env(), mockFetch(calls, standardHandler({ timeline })));
+    assert.equal(acted, true, body);
+    const assignment = calls.find((call) => call.method === "POST" && call.url.pathname.endsWith("/assignees"));
+    assert.deepEqual(requestBody(assignment), { assignees: ["alice"] }, body);
+  }
+});
+
+test("a mention from another repository does not block a claim", async () => {
+  const calls = [];
+  const timeline = crossReferencedPullRequest({
+    html_url: "https://github.com/widgets/other/pull/19",
+    body: "Suggested acme/project#7 as a follow-up. Fixes #7 in this repository.",
+  });
+  const acted = await handleEvent(payload("/claim"), env(), mockFetch(calls, standardHandler({ timeline })));
+
+  assert.equal(acted, true);
+  const assignment = calls.find((call) => call.method === "POST" && call.url.pathname.endsWith("/assignees"));
+  assert.deepEqual(requestBody(assignment), { assignees: ["alice"] });
+});
+
+test("closing keywords for this issue block a claim, including cross-repository", async () => {
+  const cases = [
+    { body: "closed: #7" },
+    { body: "Resolves https://github.com/acme/project/issues/7" },
+    {
+      html_url: "https://github.com/widgets/other/pull/19",
+      body: "Closes acme/project#7",
+    },
+  ];
+  for (const overrides of cases) {
+    const calls = [];
+    const timeline = crossReferencedPullRequest(overrides);
+    await handleEvent(payload("/claim"), env(), mockFetch(calls, standardHandler({ timeline })));
+    const reply = calls.find((call) => call.method === "POST" && call.url.pathname.endsWith("/comments"));
+    assert.match(requestBody(reply).body, /pull request \(#19\).*@bob/, overrides.body);
+    assert.ok(!calls.some((call) => call.url.pathname.endsWith("/assignees")), overrides.body);
+  }
+});
+
+test("fetches the description when the timeline event omits it", async () => {
+  const calls = [];
+  const timeline = crossReferencedPullRequest();
+  const handler = (url, method) => {
+    if (method === "GET" && url.pathname === "/repos/acme/project/pulls/19") return { body: { body: "Fixes #7" } };
+    return standardHandler({ timeline })(url, method);
+  };
+  await handleEvent(payload("/claim"), env(), mockFetch(calls, handler));
+
+  const reply = calls.find((call) => call.method === "POST" && call.url.pathname.endsWith("/comments"));
+  assert.match(requestBody(reply).body, /pull request \(#19\).*@bob/);
   assert.ok(!calls.some((call) => call.url.pathname.endsWith("/assignees")));
 });
 
